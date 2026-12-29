@@ -82,8 +82,6 @@ config = "fuxi"
 dsc = "Platforms/Xiaomi/fuxiPkg/fuxi.dsc"
 fd = "Build/fuxiPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
 preflight = [
-  "scripts/download-fuxi-firmware.py",
-  "scripts/extract-fuxi-firmware.py --delete-archive",
   "scripts/build-fuxi-dtb.py",
 ]
 submodules = [
@@ -251,6 +249,8 @@ kernel_args = [
 ]
 
 [payload.runtime]
+# CI-only skip: reuse official #201 runtime inputs extracted from payload.img (disabled runtime builder to avoid IPSW OS image download).
+enabled = false
 tool = "scripts/build-fuxi-runtime.py"
 target = "ios27"
 build = "24A446"

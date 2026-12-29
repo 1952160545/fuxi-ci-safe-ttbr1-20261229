@@ -1,0 +1,108 @@
+name: package-kernel-only
+
+# CI-only build for the safe-TTBR1 kernel fix:
+# reuses the official #201 runtime inputs (gpuaddon/trustcache/data seed extracted from payload.img)
+# and skips the IPSW OS-image/runtime rebuild that the full package workflow performs.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-26
+    timeout-minutes: 180
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      OS_PROFILE: ios-27.0.1-24A446-v57ap
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 71222d64edd2abc26488368adf49898a08c5b0ed
+          path: UniXNU
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-fuxi
+          ref: 979056a2c273549ba3bb467cf479e942b99b6055
+          path: uefi-fuxi
+          submodules: false
+          clean: false
+
+      - name: select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf blacktop/tap/ipsw unifdef zstd openssl@3
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          {
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput mformat mcopy ipsw unifdef zstd; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: stage cached firmware inputs
+        run: |
+          mkdir -p device/.cache/firmware/fuxi
+          cp device/ci-inputs/firmware/fuxi/* device/.cache/firmware/fuxi/
+          ls -l device/.cache/firmware/fuxi
+
+      - name: package kernel and boot image (skip IPSW runtime rebuild)
+        working-directory: device
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: "00000001"
+        run: |
+          scripts/package.sh --os "$OS_PROFILE" --page-size 16k --ram 12gb \
+            --unixnu ../UniXNU --uefi ../uefi-fuxi --skip-extract -- \
+            --gpu-addon "$PWD/ci-inputs/kernel.macho.gpuaddon" \
+            --owner-trust-cache "$PWD/ci-inputs/kernel.macho.trustcache" \
+            --data-ramdisk "$PWD/ci-inputs/scratch-data.img"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel-only-boot
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/boot/boot*.img
+            UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/boot/boot.json
+            UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/payload/payload.img
+            UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/kernel/kernel.macho
+            UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/package.manifest.json
