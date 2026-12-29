@@ -5,7 +5,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index f8cb56a..298eaa6 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -6955,6 +6955,261 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6955,6 +6955,277 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -61,8 +61,11 @@ index f8cb56a..298eaa6 100644
 +#else /* !XNU_TARGET_OS_OSX */
 +		static const char kIosAuthArg[] __attribute__((section("__DATA_CONST,__const"))) = "ios-auth-compat";
 +		static const char kIosStoreArg[] __attribute__((section("__DATA_CONST,__const"))) = "ios-store-compat";
++		static const char kFuxiUiArg[] __attribute__((section("__DATA_CONST,__const"))) = "fuxi-ui-compat";
 +		static const char kIosCompatLib[] __attribute__((section("__DATA_CONST,__const"))) =
 +		    "/usr/lib/libunixnu_apple_auth_store.dylib";
++		static const char kFuxiUiLib[] __attribute__((section("__DATA_CONST,__const"))) =
++		    "/usr/lib/libunixnu_fuxi_ui.dylib";
 +		static const char *const kIosAuthNames[] = {
 +			"mobileactivationd",
 +			"akd",
@@ -132,6 +135,7 @@ index f8cb56a..298eaa6 100644
 +		};
 +		static int ios_auth_enabled = -1;
 +		static int ios_store_enabled = -1;
++		static int fuxi_ui_enabled = -1;
 +		const char *exec_path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
 +		const char *base = strrchr(exec_path, '/');
 +		base = base != NULL ? base + 1 : exec_path;
@@ -169,6 +173,18 @@ index f8cb56a..298eaa6 100644
 +					want_lib = kIosCompatLib;
 +				}
 +				break;
++			}
++		}
++		if (want_lib == NULL && strcmp(base, "SpringBoard") == 0) {
++			int enabled = __atomic_load_n(&fuxi_ui_enabled, __ATOMIC_RELAXED);
++			if (enabled < 0) {
++				int v = 1;
++				PE_parse_boot_argn(kFuxiUiArg, &v, sizeof(v));
++				enabled = (v != 0) ? 1 : 0;
++				__atomic_store_n(&fuxi_ui_enabled, enabled, __ATOMIC_RELAXED);
++			}
++			if (enabled != 0) {
++				want_lib = kFuxiUiLib;
 +			}
 +		}
 +#endif /* XNU_TARGET_OS_OSX */
@@ -280,7 +296,7 @@ index 9f90247..0382f60 100644
  
  /*
   * define MB_DEBUG to display run-time debugging information
-@@ -1614,6 +1616,164 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+@@ -1614,6 +1616,176 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
  	}
  
  done:
@@ -290,6 +306,7 @@ index 9f90247..0382f60 100644
 +		static const char kMusicId[] __attribute__((section("__DATA_CONST,__const"))) = "com.apple.Music";
 +		static const char kIdsArg[] __attribute__((section("__DATA_CONST,__const"))) = "ids-compat";
 +		static const char kIdsId[] __attribute__((section("__DATA_CONST,__const"))) = "com.apple.identityservicesd";
++		static const char kFuxiUiArg[] __attribute__((section("__DATA_CONST,__const"))) = "fuxi-ui-compat";
 +		static const char kAirdropArg[] __attribute__((section("__DATA_CONST,__const"))) = "airdrop-compat";
 +		static const char kAirdropId[] __attribute__((section("__DATA_CONST,__const"))) = "com.apple.rapportd";
 +		static const struct {
@@ -392,6 +409,7 @@ index 9f90247..0382f60 100644
 +		};
 +		static int ios_auth_amfi = -1;
 +		static int ios_store_amfi = -1;
++		static int fuxi_ui_amfi = -1;
 +		struct cs_blob *blob = csproc_get_blob(p);
 +		const char *csid = blob != NULL ? csblob_get_identity(blob) : NULL;
 +		if (blob != NULL && csblob_get_platform_binary(blob) && csid != NULL) {
@@ -425,6 +443,16 @@ index 9f90247..0382f60 100644
 +					allow = (enabled != 0);
 +					break;
 +				}
++			}
++			if (!allow && strcmp(csid, "com.apple.springboard") == 0) {
++				int enabled = __atomic_load_n(&fuxi_ui_amfi, __ATOMIC_RELAXED);
++				if (enabled < 0) {
++					int v = 1;
++					PE_parse_boot_argn(kFuxiUiArg, &v, sizeof(v));
++					enabled = (v != 0) ? 1 : 0;
++					__atomic_store_n(&fuxi_ui_amfi, enabled, __ATOMIC_RELAXED);
++				}
++				allow = (enabled != 0);
 +			}
 +#endif /* XNU_TARGET_OS_OSX */
 +			if (allow) {
