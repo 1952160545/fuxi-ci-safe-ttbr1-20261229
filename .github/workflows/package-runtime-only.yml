@@ -84,7 +84,7 @@ jobs:
           ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
           ok=1
-          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput mformat mcopy unifdef zstd llvm-nm llvm-objcopy; do
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput mformat mcopy unifdef zstd; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
           done
           for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
