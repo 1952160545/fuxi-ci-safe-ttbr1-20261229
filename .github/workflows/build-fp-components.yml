@@ -1,0 +1,165 @@
+name: build-fp-components
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Allenwdk/AppleAuthStore
+          ref: 39ff0b8f3441b82808b83461d5beaee96dd0396d
+          path: auth
+          submodules: false
+      - name: select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No Xcode"; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+      - name: build updated unixnu-anisetted
+        working-directory: auth
+        run: |
+          mkdir -p build cache
+          python3 scripts/build-anisetted.py \
+            --cache-dir "$PWD/cache" \
+            --output "$PWD/build/unixnu-anisetted" \
+            --target arm64e-apple-ios27.0 \
+            --pagesize 16384 \
+            --sign
+          ls -l build/unixnu-anisetted
+          file build/unixnu-anisetted
+      - name: build credential helper
+        run: |
+          cat > fpcred_helper.m <<'EOF'
+          #import <Foundation/Foundation.h>
+          #import <Accounts/Accounts.h>
+          #import <objc/message.h>
+          #import <objc/runtime.h>
+          #include <string.h>
+          #include <stdlib.h>
+
+          int main(int argc, char **argv) {
+            @autoreleasepool {
+              uint16_t port = 6970;
+              int raw = 0;
+              for (int i = 1; i < argc; i++) {
+                if (!strcmp(argv[i], "--port") && i + 1 < argc) port = (uint16_t)atoi(argv[++i]);
+                else if (!strcmp(argv[i], "--raw")) raw = 1;
+              }
+              Class storeCls = NSClassFromString(@"ACAccountStore");
+              if (!storeCls) { fprintf(stderr, "no ACAccountStore\n"); return 2; }
+              SEL sharedSel = sel_registerName("ams_sharedAccountStore");
+              if (![(id)storeCls respondsToSelector:sharedSel]) { fprintf(stderr, "no ams_sharedAccountStore\n"); return 3; }
+              id store = ((id (*)(id, SEL))objc_msgSend)((id)storeCls, sharedSel);
+              SEL activeSel = sel_registerName("ams_activeiTunesAccount");
+              id acct = (store && [store respondsToSelector:activeSel]) ? ((id (*)(id, SEL))objc_msgSend)(store, activeSel) : nil;
+              if (!acct) { fprintf(stderr, "no active iTunes account\n"); return 4; }
+              uint64_t dsid = 0;
+              SEL dsidSel = sel_registerName("ams_DSID");
+              if ([acct respondsToSelector:dsidSel]) {
+                id d = ((id (*)(id, SEL))objc_msgSend)(acct, dsidSel);
+                if ([d isKindOfClass:[NSNumber class]]) dsid = [(NSNumber *)d unsignedLongLongValue];
+                else if ([d isKindOfClass:[NSString class]]) dsid = strtoull([(NSString *)d UTF8String], NULL, 10);
+              }
+              if (dsid == 0 && [acct respondsToSelector:@selector(accountIdentifier)]) {
+                id aid = ((id (*)(id, SEL))objc_msgSend)(acct, sel_registerName("accountIdentifier"));
+                if ([aid isKindOfClass:[NSString class]]) dsid = strtoull([(NSString *)aid UTF8String], NULL, 10);
+              }
+              NSString *tok = nil; const char *tokSrc = "none";
+              SEL stSel = sel_registerName("ams_secureToken");
+              if ([acct respondsToSelector:stSel]) {
+                id t = ((id (*)(id, SEL))objc_msgSend)(acct, stSel);
+                if ([t isKindOfClass:[NSString class]] && [(NSString *)t length] > 0) { tok = (NSString *)t; tokSrc = "acct"; }
+              }
+              if (!tok) {
+                SEL stFor = sel_registerName("ams_secureTokenForAccount:");
+                if ([store respondsToSelector:stFor]) {
+                  id t = ((id (*)(id, SEL, id))objc_msgSend)(store, stFor, acct);
+                  if ([t isKindOfClass:[NSString class]] && [(NSString *)t length] > 0) { tok = (NSString *)t; tokSrc = "store"; }
+                }
+              }
+              NSString *sf = nil;
+              SEL sfSel = sel_registerName("ams_storefront");
+              if ([acct respondsToSelector:sfSel]) {
+                id s = ((id (*)(id, SEL))objc_msgSend)(acct, sfSel);
+                if ([s isKindOfClass:[NSString class]]) sf = (NSString *)s;
+              }
+              if (!sf) sf = @"143465-19,29";
+              fprintf(stderr, "helper: dsid=%llu token_len=%lu src=%s sf=%s\n",
+                      (unsigned long long)dsid, (unsigned long)tok.length, tokSrc, sf.UTF8String);
+              if (raw) {
+                NSDictionary *info = @{@"dsid": @(dsid), @"token_len": @(tok.length), @"token_src": @(tokSrc), @"storefront": sf, @"has_token": @(tok.length > 0)};
+                NSData *out = [NSJSONSerialization dataWithJSONObject:info options:NSJSONWritingPrettyPrinted error:nil];
+                fwrite(out.bytes, 1, out.length, stdout); printf("\n"); return 0;
+              }
+              if (dsid == 0 || tok.length == 0) { fprintf(stderr, "missing dsid or token\n"); return 5; }
+              NSDictionary *body = @{@"dsid": @(dsid), @"x_token": tok, @"storefront": sf, @"machine_name": @"RedwoodMac"};
+              NSData *jd = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+              NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%u/v1/fairplay/auto_enroll", (unsigned)port]];
+              NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+              req.HTTPMethod = @"POST";
+              req.timeoutInterval = 90;
+              [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+              req.HTTPBody = jd;
+              NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+              cfg.timeoutIntervalForRequest = 90;
+              cfg.timeoutIntervalForResource = 120;
+              NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
+              __block BOOL done = NO; __block NSInteger code = 0; __block NSData *resp = nil;
+              [[sess dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+                resp = d; code = [(NSHTTPURLResponse *)r statusCode];
+                if (e) fprintf(stderr, "http err: %s\n", e.localizedDescription.UTF8String);
+                done = YES;
+              }] resume];
+              NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:120];
+              while (!done && [deadline timeIntervalSinceNow] > 0) {
+                [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+              }
+              if (resp.length) fwrite(resp.bytes, 1, resp.length, stdout);
+              printf("\n");
+              return done ? ((code >= 200 && code < 300) ? 0 : 6) : 7;
+            }
+          }
+          EOF
+          cat > helper-ent.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>platform-application</key><true/>
+            <key>get-task-allow</key><true/>
+            <key>application-identifier</key><string>org.unixnu.fptools</string>
+            <key>keychain-access-groups</key><array>
+              <string>com.apple.appstored</string>
+              <string>com.apple.itunesstored</string>
+              <string>com.apple.accountsd</string>
+              <string>com.apple.AppStore</string>
+            </array>
+          </dict></plist>
+          EOF
+          xcrun --sdk iphoneos clang -target arm64e-apple-ios27.0 -fobjc-arc -O2 -framework Foundation -framework Accounts -o fpcred_helper fpcred_helper.m
+          codesign --force --sign - --pagesize 16384 --entitlements helper-ent.plist --identifier org.unixnu.fptools fpcred_helper
+          codesign -d --entitlements :- fpcred_helper
+          ls -l fpcred_helper
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fp-components
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            auth/build/unixnu-anisetted
+            fpcred_helper
