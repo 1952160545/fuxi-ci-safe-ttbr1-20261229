@@ -45,7 +45,7 @@
 	url = https://github.com/UniXNU/QcomSdx70Baseband.git
 [submodule "drivers/AppleAuthStore"]
 	path = drivers/AppleAuthStore
-	url = https://github.com/UniXNU/AppleAuthStore.git
+	url = https://github.com/Allenwdk/AppleAuthStore.git
 [submodule "drivers/AppleKeyStoreState"]
 	path = drivers/AppleKeyStoreState
 	url = https://github.com/UniXNU/AppleKeyStoreState.git

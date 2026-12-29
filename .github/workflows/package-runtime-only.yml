@@ -1,0 +1,186 @@
+name: package-runtime-only
+
+# Fast Apple Store / FairPlay runtime update:
+# builds only AppleAuthStore PR12 components (libunixnu_apple_auth_store.dylib,
+# unixnu-anisetted, unixnu-nacd), merges them into the official #201 runtime
+# inputs, and repacks payload/firmware/boot.img with the existing safe-TTBR1
+# kernel (no XNU kernel recompile).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  package:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      OS_PROFILE: ios-27.0.1-24A446-v57ap
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 71222d64edd2abc26488368adf49898a08c5b0ed
+          path: UniXNU
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-fuxi
+          ref: 979056a2c273549ba3bb467cf479e942b99b6055
+          path: uefi-fuxi
+          submodules: false
+          clean: false
+
+      - name: download existing safe-TTBR1 kernel artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-only-boot
+          run-id: 52491911614
+          repository: ${{ github.repository }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: prev
+
+      - name: select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf blacktop/tap/ipsw unifdef zstd openssl@3
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          {
+            echo "$BISON_PREFIX/bin"
+            echo "$LLVM_PREFIX/bin"
+            echo "$LLD_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput mformat mcopy unifdef zstd llvm-nm llvm-objcopy; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: stage cached inputs
+        run: |
+          set -euxo pipefail
+          KERNEL=$(find prev -name kernel.macho -type f | head -n 1)
+          test -n "$KERNEL"
+          ls -l "$KERNEL"
+          cp "$KERNEL" device/ci-inputs/kernel.macho
+          mkdir -p device/.cache/firmware/fuxi
+          cp device/ci-inputs/firmware/fuxi/* device/.cache/firmware/fuxi/
+          ls -l device/ci-inputs/kernel.macho device/.cache/firmware/fuxi
+
+      - name: build AppleAuthStore PR12 components
+        working-directory: device
+        run: |
+          set -euxo pipefail
+          rm -rf build-auth build-deps
+          mkdir -p build-auth/compat build-auth/bin/GKCentralCache.momd build-auth/daemons build-deps
+          cp ci-inputs/GKCentralCache.momd/* build-auth/bin/GKCentralCache.momd/
+          python3 drivers/AppleAuthStore/scripts/build-compat.py \
+            --output "$PWD/build-auth/compat" \
+            --target arm64e-apple-ios27.0 \
+            --pagesize 16384
+          python3 drivers/AppleAuthStore/scripts/build-anisetted.py \
+            --cache-dir "$PWD/../UniXNU/.cache/apple-auth-deps" \
+            --output "$PWD/build-auth/bin/unixnu-anisetted" \
+            --target arm64e-apple-ios27.0 \
+            --pagesize 16384 \
+            --sign
+          cp drivers/AppleAuthStore/anisetted/org.unixnu.anisetted.plist build-auth/daemons/
+          python3 drivers/AppleAuthStore/nacd/scripts/build-nacd.py \
+            --cache-dir "$PWD/build-deps/nacd" \
+            --unicorn-cache-dir "$PWD/build-deps/unicorn-ios" \
+            --output "$PWD/build-auth/bin/unixnu-nacd" \
+            --pagesize 16384 \
+            --sign
+          cp drivers/AppleAuthStore/nacd/org.unixnu.nacd.plist build-auth/daemons/
+          chmod 755 build-auth/compat/lib/libunixnu_apple_auth_store.dylib build-auth/bin/unixnu-anisetted build-auth/bin/unixnu-nacd
+          find build-auth -maxdepth 3 -type f -print
+
+      - name: merge addon and trust cache
+        working-directory: device
+        run: |
+          set -euxo pipefail
+          python3 ../UniXNU/scripts/addon-add-dir.py \
+            ci-inputs/kernel.macho.gpuaddon build/kernel.macho.gpuaddon.new \
+            lib build-auth/compat/lib bin build-auth/bin daemons build-auth/daemons
+          CDHASHES=""
+          for f in build-auth/compat/lib/libunixnu_apple_auth_store.dylib build-auth/bin/unixnu-anisetted build-auth/bin/unixnu-nacd; do
+            h=$(codesign --display --verbose=4 "$f" 2>&1 | sed -n 's/^CDHash=//p')
+            echo "$f $h"
+            test ${#h} -eq 40
+            CDHASHES="$CDHASHES $h"
+          done
+          python3 ../UniXNU/scripts/trust-append-module.py \
+            ci-inputs/kernel.macho.trustcache build/kernel.macho.trustcache.new $CDHASHES
+
+      - name: repack payload, firmware and boot image
+        working-directory: device
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: "00000001"
+        run: |
+          set -euxo pipefail
+          export UNIXNU_PAGE_SIZE=16384
+          export UNIXNU_GPU_BACKEND=native
+          export FUXI_RAM_GB=12
+          export UNIXNU_FIRMWARE_DEFINES="FUXI_RAM_GB=12"
+          python3 ../UniXNU/unixnu build payload firmware \
+            -D "$PWD" --os "$OS_PROFILE" --gpu-backend native \
+            --uefi "$PWD/../uefi-fuxi" \
+            --kernel "$PWD/ci-inputs/kernel.macho" \
+            --gpu-addon "$PWD/build/kernel.macho.gpuaddon.new" \
+            --owner-trust-cache "$PWD/build/kernel.macho.trustcache.new" \
+            --data-ramdisk "$PWD/ci-inputs/scratch-data.img"
+          python3 ../UniXNU/unixnu bootimg -D "$PWD" --os "$OS_PROFILE" --uefi "$PWD/../uefi-fuxi"
+          python3 scripts/repack-fuxi-inplace-boot.py \
+            ../UniXNU/out/fuxi/$OS_PROFILE/fuxi/boot/boot.img \
+            --shim ../uefi-fuxi/BootShim/InPlace.S
+          cp -f ../UniXNU/out/fuxi/$OS_PROFILE/fuxi/boot/boot.img \
+            ../UniXNU/out/fuxi/$OS_PROFILE/fuxi/boot/boot-12gb.img
+          ls -l ../UniXNU/out/fuxi/$OS_PROFILE/fuxi/boot ../UniXNU/out/fuxi/$OS_PROFILE/fuxi/payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-only-boot
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/boot/boot*.img
+            UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/boot/boot.json
+            UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/payload/payload.img
+            UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/payload/payload.json
+            UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/package.manifest.json
