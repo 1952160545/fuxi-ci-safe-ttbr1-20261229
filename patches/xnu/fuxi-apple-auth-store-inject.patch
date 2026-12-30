@@ -306,7 +306,6 @@ index 9f90247..0382f60 100644
 +		static const char kMusicId[] __attribute__((section("__DATA_CONST,__const"))) = "com.apple.Music";
 +		static const char kIdsArg[] __attribute__((section("__DATA_CONST,__const"))) = "ids-compat";
 +		static const char kIdsId[] __attribute__((section("__DATA_CONST,__const"))) = "com.apple.identityservicesd";
-+		static const char kFuxiUiArg[] __attribute__((section("__DATA_CONST,__const"))) = "fuxi-ui-compat";
 +		static const char kAirdropArg[] __attribute__((section("__DATA_CONST,__const"))) = "airdrop-compat";
 +		static const char kAirdropId[] __attribute__((section("__DATA_CONST,__const"))) = "com.apple.rapportd";
 +		static const struct {
@@ -339,6 +338,7 @@ index 9f90247..0382f60 100644
 +#else /* !XNU_TARGET_OS_OSX */
 +		static const char kIosAuthArg[] __attribute__((section("__DATA_CONST,__const"))) = "ios-auth-compat";
 +		static const char kIosStoreArg[] __attribute__((section("__DATA_CONST,__const"))) = "ios-store-compat";
++		static const char kFuxiUiArg[] __attribute__((section("__DATA_CONST,__const"))) = "fuxi-ui-compat";
 +		static const char *const kIosAuthCsids[] = {
 +			"com.apple.mobileactivationd",
 +			"com.apple.akd",
