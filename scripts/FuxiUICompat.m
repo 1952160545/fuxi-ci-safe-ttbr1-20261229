@@ -15,6 +15,7 @@
 #import <os/log.h>
 #import <fcntl.h>
 #import <stdarg.h>
+#import <stdlib.h>
 #import <stdio.h>
 #import <string.h>
 #import <unistd.h>

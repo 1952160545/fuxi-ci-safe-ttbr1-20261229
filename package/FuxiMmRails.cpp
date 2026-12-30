@@ -165,3 +165,16 @@ extern "C" uint32_t fuxi_mm_rail_active_mask(void) {
 extern "C" uint32_t fuxi_mm_rail_clients_mask(void) {
     return __atomic_load_n(&gMm.state.clients_mask, __ATOMIC_ACQUIRE);
 }
+
+/* Board package interconnect bandwidth hook used by FuxiCamera QcomCameraDarwin.cpp.
+ * Experimental FuxiIcc framework is not enabled on this baseline; returning -ENODEV
+ * makes opsSetBw return QCOM_CAM_BW_DIRECT so FuxiCamera writes the BCM bus clock
+ * votes directly (identical to documented fuxi-icc=0 path). A concrete definition is
+ * required because static arm64e.kernel link resolves PAC $auth_ptr relocations
+ * against weak_import hooks even when guarded by a null-pointer check. */
+extern "C" int fuxi_camera_set_bw(uint32_t port, uint64_t ab_bytes_per_s, uint64_t ib_bytes_per_s) {
+    (void)port;
+    (void)ab_bytes_per_s;
+    (void)ib_bytes_per_s;
+    return -19;
+}
