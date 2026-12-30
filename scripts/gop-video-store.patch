@@ -1,0 +1,68 @@
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index 2f3f762..73ff9ee 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -1663,6 +1663,48 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         return pick;
+     }
+     // Multi-layer GPU fence wait across all updated active layers (reserves scanout slots while pending).
++    // Backport of the sheng video-store requirement: the DPU fetches the linear
++    // NV12/P010 planes directly, while decoder writes may still be dirty in the
++    // producer's cache (a reused slot mapping is a translation cache, not evidence
++    // that the pixels are clean). Store the displayed Y/UV spans to memory before
++    // every flip that changes video content.
++    static bool nativeStoreVideoPlanes(const DirectSlot &slot, const native_dpu::LayerDesc &layer) {
++        if (!slot.memory || !slot.surface || slot.compMemory || slot.ubwc.active ||
++            layer.ubwc.active || !layer.active || !native_dpu::isVideoFormat(layer.format))
++            return false;
++        const auto &v = layer.video;
++        const auto &g = layer.geom;
++        const bool ten = layer.format == native_dpu::kFmtP010Video || layer.format == native_dpu::kFmtP010Full;
++        const uint64_t w = uint64_t(g.sx) + g.sw, h = uint64_t(g.sy) + g.sh;
++        const uint64_t row = w * (ten ? 2u : 1u);
++        const uint64_t bytes = slot.memory->getLength();
++        const uint64_t alloc = native_legacy_surface_allocation(slot.surface);
++        if (!v.enabled() || v.tenBit != ten || !g.sw || !g.sh || w > 16384u || h > 16384u ||
++            ((g.sx | g.sy | g.sw | g.sh) & 1u) || ((v.yBase | v.uvBase) & 63u) ||
++            ((v.yPitch | v.uvPitch) & 15u) || !v.yPitch || !v.uvPitch ||
++            v.yPitch != layer.stride || row > v.yPitch || row > v.uvPitch ||
++            v.yBase + h * v.yPitch > v.uvBase ||
++            v.uvBase + (h / 2u) * v.uvPitch > v.bytes || v.bytes > alloc || alloc > bytes ||
++            bytes > uint64_t(slot.pages) * 4096u || (slot.memory->getFlags() & kIOMemoryRemote))
++            return false;
++        auto store = [&](uint64_t first, uint64_t end) {
++            if (first >= end || end > bytes) return false;
++            while (first < end) {
++                const uint64_t left = 4096u - (first & 4095u);
++                const uint64_t n = end - first < left ? end - first : left;
++                if (slot.memory->performOperation(kIOMemoryIncoherentIOStore, first, n) != kIOReturnSuccess) return false;
++                first += n;
++            }
++            return true;
++        };
++        const uint64_t firstY = v.yBase + uint64_t(g.sy) * v.yPitch;
++        const uint64_t endY = v.yBase + h * v.yPitch;
++        const uint64_t firstUV = v.uvBase + (uint64_t(g.sy) / 2u) * v.uvPitch;
++        const uint64_t endUV = v.uvBase + (h / 2u) * v.uvPitch;
++        if (!store(firstY, endY) || !store(firstUV, endUV)) return false;
++        __asm__ volatile("dsb sy" ::: "memory");
++        return true;
++    }
+     bool gpuWroteLayers(const OriginalLegacySwapRequest *request,const int *slots,unsigned count,E1Snapshot *outE1=nullptr) {
+         traceGpuComplete=false;
+         if(!outE1)outE1=&pendingE1;
+@@ -3033,6 +3075,14 @@ public:
+                 transferred=true;
+                 return true;
+             }
++            for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
++                if(!descs[l].active || !descs[l].video.enabled())continue;
++                if(!plan.layers[l].updated && ml->shownSlots[l]==slots[l] &&
++                   ml->curLayerState[l].active && ml->curLayerState[l].video.enabled())continue;
++                const int s=slots[l];
++                if(s<0 || unsigned(s)>=MultiLayerState::kMaxSlots)continue;
++                (void)nativeStoreVideoPlanes(ml->slots[s],descs[l]);
++            }
+             if(directBoot) {
+                 hasBackendLayout=false;
+                 if(ops && ops->blank)(void)ops->blank(ops->context,false);

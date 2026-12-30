@@ -554,6 +554,16 @@ gop_dir = DEVICE / 'drivers/GopFramebuffer'
 if not (gop_dir / 'NativeLegacyDisplay.cpp').is_file():
     gop_dir = ROOT / 'drivers/GopFramebuffer'
 
+# Backport sheng's DPU YUV video-plane cache store before compiling the legacy display driver.
+video_store_patch = Path(__file__).resolve().with_name('gop-video-store.patch')
+if video_store_patch.is_file():
+    already_applied = subprocess.run(
+        ['git', '-C', str(gop_dir), 'apply', '--reverse', '--check', str(video_store_patch)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    if not already_applied:
+        subprocess.run(['git', '-C', str(gop_dir), 'apply', '--check', str(video_store_patch)], check=True)
+        subprocess.run(['git', '-C', str(gop_dir), 'apply', str(video_store_patch)], check=True)
+
 sources = [
     gop_dir / 'NativeLegacyDisplay.cpp',
     gop_dir / 'NativeLegacyRequest.h',
